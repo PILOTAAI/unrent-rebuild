@@ -104,8 +104,10 @@ while read -r name ref digest; do
   case $repo in ghcr.io/pilotaai/*) ;; *) continue ;; esac
   wf=$(first_party_workflow "$repo") || { echo "rebuild: $name ($repo) is a first-party image with no known producing workflow; not signing" >&2; exit 1; }
   if [ "$RESOLVE" = placeholder ]; then echo "  $name: attestation not checked (placeholder lock, tests)"; continue; fi
+  # Built and attested on Unrent's own runner (PILOTAAI/unrent docs/ci-runners.md): their certificates say self-hosted.
+  deny=true; case $wf in pgbouncer-image.yml | postgres-supabase-image.yml) deny=false ;; esac
   gh attestation verify "oci://$repo@$digest" --bundle-from-oci --repo PILOTAAI/unrent \
-    --signer-workflow "PILOTAAI/unrent/.github/workflows/$wf" --source-ref refs/heads/main --deny-self-hosted-runners >/dev/null \
+    --signer-workflow "PILOTAAI/unrent/.github/workflows/$wf" --source-ref refs/heads/main --deny-self-hosted-runners="$deny" >/dev/null \
     || { echo "rebuild: $name ($repo@$digest) has no build-provenance attestation by $wf on PILOTAAI/unrent main; not signing" >&2; exit 1; }
   echo "  $name: attested by $wf on main"
 done < <(jq -r '.images | to_entries[] | "\(.key) \(.value.ref) \(.value.digest)"' "$LOCK")
