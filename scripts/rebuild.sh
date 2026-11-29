@@ -94,6 +94,7 @@ first_party_workflow() {
     ghcr.io/pilotaai/unrent-postgres-supabase) echo postgres-supabase-image.yml ;;
     ghcr.io/pilotaai/unrent-caddy) echo caddy-image.yml ;;
     ghcr.io/pilotaai/unrent-pbm) echo pbm-image.yml ;;
+    ghcr.io/pilotaai/unrent-pgbouncer) echo pgbouncer-image.yml ;;
     *) return 1 ;;
   esac
 }
