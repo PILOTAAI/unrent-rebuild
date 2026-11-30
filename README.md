@@ -1,6 +1,6 @@
 # unrent-rebuild
 
-The second signature on every [Unrent](https://unrent.dev) agent release.
+The second signature on every [Unrent](https://unrent.dev) agent release, and on every Enterprise release bundle.
 
 ## Architecture
 
@@ -53,6 +53,41 @@ public-good trusted root compiled into it. One compromised pipeline cannot ship 
 
 A mismatch fails the run and shows which files differ; nothing is signed and no server updates.
 
+## Enterprise release bundles
+
+The same second signature covers the bundle an Enterprise install in a customer's own Cloudflare account runs
+(`unrent-enterprise-<version>.tar`, PILOTAAI/unrent docs/enterprise-own-account.md §3):
+
+| | Repository | Workflow | Signs when |
+|---|---|---|---|
+| 1 | `PILOTAAI/unrent` | `.github/workflows/enterprise-release.yml` @ `refs/heads/main` | it built the bundle from main's head |
+| 2 | **this repository** | `.github/workflows/enterprise-rebuild.yml` @ `refs/tags/enterprise-v<version>` | it rebuilt the manifest's commit **byte for byte** |
+
+1. `watch.yml` lists PILOTAAI/unrent's `enterprise-v*` tags. For a bundle whose record on get.unrent.dev
+   (`/enterprise/records/<version>.json`) says `"sigstore": "1-of-2"`, it first runs `enterprise-rebuild-check.yml` on
+   `main` (the dry run). Once that passed at the same commit, its `tag` job creates `enterprise-v<version>` here with the
+   release tagger App. Only that App can create such a tag, and none can ever move or be deleted (ruleset).
+2. `enterprise-rebuild.yml` (environment `enterprise-rebuild`, tags `enterprise-v*` only) checks its tag is on this
+   repository's `main`. Then `scripts/enterprise-rebuild.sh`:
+   - reads the record: the bundle's SHA-256, signature 1, the manifest and the console's attestation (PILOTAAI/unrent is
+     internal; the bundle itself is never public);
+   - checks out PILOTAAI/unrent at the manifest's commit, which must be on its main;
+   - rebuilds with that commit's own `scripts/enterprise-release-build.sh`, every input from the manifest. The agent
+     releases come from get.unrent.dev, 2-of-2 by the agent's verifier. The release it follows is this repository's own
+     release of it: the manifest it rebuilt and countersigned;
+   - checks the console's attestation over the rebuilt console (enterprise-release.yml on main at that commit);
+   - requires the rebuilt manifest and the bundle's SHA-256 to be the record's;
+   - verifies signature 1 over the rebuilt bytes with the installer's own verifier.
+
+   Then the workflow checks signature 1 with cosign and signs keylessly. It checks both signatures with the installer
+   and publishes `<bundle>.rebuild.sigstore.json`, `manifest.json` and `SHA256SUMS` as this repository's release
+   `enterprise-v<version>`, never the bundle.
+3. Unrent's `release-watch.yml` sees the release and runs `deploy.yml`, which verifies the bundle 2-of-2 with the
+   installer. get.unrent.dev then serves it at `/enterprise/<version>/`, only with a download token.
+
+Installs (`unrent-enterprise`) pin this workflow at the version's tag by this repository's id and owner id, as agents
+pin `rebuild.yml`.
+
 ## What this protects against, and what not
 
 It catches a release whose bytes, or whose pinned image digests, do not come from the tagged source on main: a compromised release run, runner,
@@ -65,6 +100,7 @@ signs something that is not a published release.
 ## Repository settings
 
 Created and kept in shape by OpenTofu in PILOTAAI/unrent (`infra/github`, docs/release-signing.md): public, this
-content on `main`, environment `rebuild` limited to `agent-v*` tags, tag ruleset (`agent-v*` tags cannot be moved or
-deleted), branch ruleset on `main`, and the Actions secret `UNRENT_SOURCE_DEPLOY_KEY` (the private half of a
+content on `main`, environment `rebuild` limited to `agent-v*` tags and `enterprise-rebuild` to `enterprise-v*` tags,
+tag rulesets (`agent-v*` and `enterprise-v*` tags cannot be moved or deleted, and only the release tagger App can create
+them), branch ruleset on `main`, and the Actions secret `UNRENT_SOURCE_DEPLOY_KEY` (the private half of a
 read-only deploy key on PILOTAAI/unrent). Change these files in PILOTAAI/unrent (`release-rebuild/`), not here.
