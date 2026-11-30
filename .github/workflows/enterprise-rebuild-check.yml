@@ -1,0 +1,73 @@
+name: enterprise-rebuild-check
+run-name: enterprise-rebuild-check ${{ inputs.version }}
+# A dry run of enterprise-rebuild.yml for one Enterprise release, on main: the same source checkout and byte-for-byte
+# rebuild (with the first signature checked over the rebuilt bytes), with no tag, no environment, no OIDC token, no
+# signature and no release. watch.yml creates the protected tag enterprise-v<version> (which can never move or be
+# deleted, infra/github/rebuild.tf) and so starts enterprise-rebuild.yml there only after this passed for that version
+# at the same commit of main, so a broken workflow cannot pin a release to a tag that cannot be countersigned.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Enterprise release to rebuild (for example 1.0.0)
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: enterprise-rebuild-check-${{ inputs.version }}
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: rebuild, persist-credentials: false }
+      - name: Version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          v=$INPUT_VERSION
+          printf '%s\n' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || { echo "::error::bad version $v"; exit 1; }
+          commit=$(curl -fsS --retry 5 --retry-all-errors "https://get.unrent.dev/enterprise/records/$v.json" | jq -r .commit)
+          [[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo "::error::get.unrent.dev has no record of enterprise $v"; exit 1; }
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          echo "COMMIT=$commit" >> "$GITHUB_ENV"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      # The source, read-only, at the commit the bundle's manifest names (the deploy key exists only during this step).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: PILOTAAI/unrent
+          ref: ${{ steps.version.outputs.commit }}
+          ssh-key: ${{ secrets.UNRENT_SOURCE_DEPLOY_KEY }}
+          path: src
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with: { go-version-file: src/agent/go.mod, cache: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: 22 }
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with: { cosign-release: v3.1.4 }
+      # pnpm at the source's packageManager version, through Node's corepack (no Actions cache: an independent build).
+      - name: The source's dependencies
+        run: cd src && corepack enable && pnpm install --frozen-lockfile
+      - name: Rebuild and compare byte for byte
+        # bash: OpenTofu syncs this file through the contents API, which does not keep the executable bit.
+        run: bash rebuild/scripts/enterprise-rebuild.sh "$VERSION" src out
+      - name: Signature 1 with cosign, over the rebuilt bytes (independently of the installer's verifier, which the script used)
+        run: |
+          f="out/unrent-enterprise-$VERSION.tar"
+          cosign verify-blob --bundle "$f.release.sigstore.json" --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/PILOTAAI/unrent/.github/workflows/enterprise-release.yml@refs/heads/main" \
+            --certificate-github-workflow-repository PILOTAAI/unrent --certificate-github-workflow-sha "$COMMIT" "$f"
+      - name: Report
+        run: |
+          { echo "## enterprise $VERSION rebuilds byte for byte from \`$COMMIT\`"; echo; echo '```'; (cd out && sha256sum "unrent-enterprise-$VERSION.tar" manifest.json); echo '```'; } >> "$GITHUB_STEP_SUMMARY"
