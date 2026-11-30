@@ -2,6 +2,9 @@ name: watch
 # Finds Unrent agent releases this repository has not countersigned yet and starts rebuild.yml for each, at a tag of
 # the same name in THIS repository (its certificate then names refs/tags/agent-v<version>). A release qualifies once
 # PILOTAAI/unrent has the tag and get.unrent.dev publishes it (with the release workflow's signature, sigstore 1-of-2).
+# Enterprise release bundles the same way: PILOTAAI/unrent's enterprise-v<version> tag (its 1-of-2 release) and
+# get.unrent.dev's record of it saying 1-of-2 start enterprise-rebuild-check.yml, then the tag here, whose push runs
+# enterprise-rebuild.yml at it (its certificate then names refs/tags/enterprise-v<version>).
 # NV-37: only the release tagger GitHub App can create agent-v* tags here (PILOTAAI/unrent infra/github/release-tags.tf;
 # no person, deploy key or GITHUB_TOKEN can), so the `tag` job creates each new tag on this commit of main with that
 # App's token (Contents: write on this repository only, the tag step alone), and the tag's push starts rebuild.yml at
@@ -82,6 +85,42 @@ jobs:
               echo "$tag: rebuild started"
             fi
           done
+          # Enterprise release bundles (docs/enterprise-own-account.md §3): the same dry run, tag and retry rules, with
+          # enterprise-rebuild-check.yml and enterprise-rebuild.yml; get.unrent.dev's record says what is pending.
+          for tag in $(git -C src tag -l 'enterprise-v*' --sort=-v:refname | head -10); do
+            v=${tag#enterprise-v}
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then continue; fi
+            s=$(curl -fsS "https://get.unrent.dev/enterprise/records/$v.json" | jq -r .sigstore 2>/dev/null || echo unpublished)
+            [ "$s" = 1-of-2 ] || { echo "$tag: get.unrent.dev has '$s'; nothing to do"; continue; }
+            if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+              runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow enterprise-rebuild-check.yml --branch main --limit 50 \
+                --json displayTitle,headSha,status,conclusion \
+                --jq "[.[] | select(.displayTitle == \"enterprise-rebuild-check $v\" and .headSha == \"$GITHUB_SHA\")]")
+              if [ "$(jq '[.[] | select(.conclusion == "success")] | length' <<<"$runs")" = 0 ]; then
+                if [ "$(jq 'length' <<<"$runs")" = 0 ]; then
+                  gh workflow run enterprise-rebuild-check.yml --repo "$GITHUB_REPOSITORY" --ref main -f version="$v"
+                  echo "$tag: dry run started"
+                elif [ "$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")" != 0 ]; then
+                  echo "$tag: dry run in progress"
+                else
+                  echo "::warning::$tag: the dry run failed at this commit; no tag is created (fix release-rebuild/ and sync)"
+                fi
+                continue
+              fi
+              new+=("$tag")
+              echo "$tag: dry run passed at $GITHUB_SHA; tagging"
+              continue
+            fi
+            runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow enterprise-rebuild.yml --branch "$tag" --limit 50 --json status,conclusion)
+            if [ "$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")" != 0 ]; then
+              echo "$tag: rebuild in progress"
+            elif [ "$(jq '[.[] | select(.conclusion == "failure")] | length' <<<"$runs")" -ge 3 ]; then
+              echo "::warning::$tag: enterprise-rebuild.yml failed 3 times at this tag; not retried (the tag cannot move; the next release is countersigned)"
+            else
+              gh workflow run enterprise-rebuild.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
+              echo "$tag: rebuild started"
+            fi
+          done
           echo "tags=${new[*]}" >> "$GITHUB_OUTPUT"
 
   tag:
@@ -114,7 +153,7 @@ jobs:
           TAGS: ${{ needs.watch.outputs.tags }}
         run: |
           for tag in $TAGS; do
-            [[ $tag =~ ^(agent-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?)$ ]] || { echo "::error::bad tag '$tag'"; exit 1; }
+            [[ $tag =~ ^((agent|enterprise)-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?)$ ]] || { echo "::error::bad tag '$tag'"; exit 1; }
             if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then echo "$tag exists; the watch handles it"; continue; fi
             gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
             echo "$tag: tagged $GITHUB_SHA; its push runs rebuild.yml at the tag"
