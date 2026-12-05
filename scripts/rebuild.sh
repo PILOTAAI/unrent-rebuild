@@ -95,6 +95,7 @@ first_party_workflow() {
     ghcr.io/pilotaai/unrent-caddy) echo caddy-image.yml ;;
     ghcr.io/pilotaai/unrent-pbm) echo pbm-image.yml ;;
     ghcr.io/pilotaai/unrent-pgbouncer) echo pgbouncer-image.yml ;;
+    ghcr.io/pilotaai/unrent-opengrep) echo opengrep-image.yml ;;
     *) return 1 ;;
   esac
 }
@@ -105,7 +106,7 @@ while read -r name ref digest; do
   wf=$(first_party_workflow "$repo") || { echo "rebuild: $name ($repo) is a first-party image with no known producing workflow; not signing" >&2; exit 1; }
   if [ "$RESOLVE" = placeholder ]; then echo "  $name: attestation not checked (placeholder lock, tests)"; continue; fi
   # Built and attested on Unrent's own runner (PILOTAAI/unrent docs/ci-runners.md): their certificates say self-hosted.
-  deny=true; case $wf in pbm-image.yml | pgbouncer-image.yml | postgres-supabase-image.yml) deny=false ;; esac
+  deny=true; case $wf in pbm-image.yml | pgbouncer-image.yml | postgres-supabase-image.yml | opengrep-image.yml) deny=false ;; esac
   gh attestation verify "oci://$repo@$digest" --bundle-from-oci --repo PILOTAAI/unrent \
     --signer-workflow "PILOTAAI/unrent/.github/workflows/$wf" --source-ref refs/heads/main --deny-self-hosted-runners="$deny" >/dev/null \
     || { echo "rebuild: $name ($repo@$digest) has no build-provenance attestation by $wf on PILOTAAI/unrent main; not signing" >&2; exit 1; }
@@ -133,4 +134,20 @@ for arch in $ARCHES; do
   fi
 done
 $ok || { echo "rebuild: the release is not reproducible from $TAG; not signing" >&2; exit 1; }
+case $(jq -r '.cli_sigstore // "none"' "$PUB/manifest.json") in
+  none) ;;
+  1-of-2|2-of-2)
+    echo "== portable CLI reproduction"
+    SOURCE_DATE_EPOCH=$(git -C "$SRC" log -1 --format=%ct "$commit") \
+      "$SRC/agent/packaging/cli-release.sh" "$V" "$OUT/rebuilt"
+    for target in darwin-amd64 darwin-arm64 linux-amd64 linux-arm64 windows-amd64 windows-arm64; do
+      f="unrent-cli-$V-$target.tar.gz"
+      curl -fsS --retry 3 -o "$PUB/$f" "$BASE/releases/$V/$f"
+      curl -fsS --retry 3 -o "$PUB/$f.release.sigstore.json" "$BASE/releases/$V/$f.release.sigstore.json"
+      "$OUT/release-tool" verify -only release -version "$V" -file "$PUB/$f" -release "$PUB/$f.release.sigstore.json" ${TRUSTED_ROOT:+-trusted-root "$TRUSTED_ROOT"}
+      cmp "$PUB/$f" "$OUT/rebuilt/$f"
+    done
+    ;;
+  *) echo 'rebuild: unknown portable CLI signature state' >&2; exit 1 ;;
+esac
 echo "PASS: $TAG rebuilt byte for byte; ready to sign $OUT/rebuilt/*.tar.gz"
