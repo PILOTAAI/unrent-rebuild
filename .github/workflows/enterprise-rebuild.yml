@@ -25,10 +25,10 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/enterprise-v')
     runs-on: ubuntu-24.04
     timeout-minutes: 75
-    environment: enterprise-rebuild   # deployment policy: tags enterprise-v* only (infra/github)
+    outputs:
+      manifest_sha256: ${{ steps.seal.outputs.manifest_sha256 }}
     permissions:
-      contents: write          # this repository's release
-      id-token: write          # GitHub OIDC → Fulcio certificate (keyless signature)
+      contents: read
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -78,28 +78,92 @@ jobs:
           cosign verify-blob --bundle "$f.release.sigstore.json" --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             --certificate-identity "https://github.com/PILOTAAI/unrent/.github/workflows/enterprise-release.yml@refs/heads/main" \
             --certificate-github-workflow-repository PILOTAAI/unrent --certificate-github-workflow-sha "$COMMIT" "$f"
-      # Only identical bytes get here. Keyless, at this repository's tag; the signing config pins Fulcio, Rekor v1 and
-      # the TSA (rekor.sigstore.dev).
-      - name: Sign keylessly (signature 2 of 2)
+      - name: Encrypt the rebuilt private bundle for the isolated signer
+        id: seal
+        env:
+          TRANSFER_PUBLIC_KEY: ${{ vars.UNRENT_ENTERPRISE_REBUILD_TRANSFER_PUBLIC_KEY }}
+          TRANSFER_FINGERPRINT: ${{ vars.UNRENT_ENTERPRISE_REBUILD_TRANSFER_FINGERPRINT }}
         run: |
-          f="out/unrent-enterprise-$VERSION.tar"
+          set -euo pipefail
+          [[ "$TRANSFER_FINGERPRINT" =~ ^[A-F0-9]{40}$ ]]
+          test -n "$TRANSFER_PUBLIC_KEY"
+          gnupg=$(mktemp -d "$RUNNER_TEMP/enterprise-transfer.XXXXXXXX")
+          trap 'rm -rf -- "$gnupg"' EXIT
+          printf '%s\n' "$TRANSFER_PUBLIC_KEY" | gpg --batch --homedir "$gnupg" --import
+          mkdir -p transfer
+          gpg --batch --homedir "$gnupg" --trust-model always --recipient "$TRANSFER_FINGERPRINT" \
+            --output transfer/bundle.tar.gpg --encrypt "out/unrent-enterprise-$VERSION.tar"
+          manifest_sha256=$(sha256sum out/manifest.json | cut -d' ' -f1)
+          [[ "$manifest_sha256" =~ ^[a-f0-9]{64}$ ]]
+          printf 'manifest_sha256=%s\n' "$manifest_sha256" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: enterprise-reproduction-encrypted
+          path: transfer/bundle.tar.gpg
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: [rebuild]
+    if: startsWith(github.ref, 'refs/tags/enterprise-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: enterprise-rebuild
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: rebuild, fetch-depth: 0, persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: enterprise-reproduction-encrypted, path: transfer }
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with: { cosign-release: v3.1.4 }
+      - name: Confirm that this immutable tag is on main
+        run: git -C rebuild merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+      - name: Verify and sign the identical Enterprise bundle
+        env:
+          TRANSFER_PRIVATE_KEY: ${{ secrets.UNRENT_ENTERPRISE_REBUILD_TRANSFER_PRIVATE_KEY }}
+          REBUILT_MANIFEST_SHA256: ${{ needs.rebuild.outputs.manifest_sha256 }}
+          TRANSFER_FINGERPRINT: ${{ vars.UNRENT_ENTERPRISE_REBUILD_TRANSFER_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          VERSION=${GITHUB_REF_NAME#enterprise-v}
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]
+          [[ "$TRANSFER_FINGERPRINT" =~ ^[A-F0-9]{40}$ ]]
+          test -n "$TRANSFER_PRIVATE_KEY"
+          umask 077
+          work=$(mktemp -d "$RUNNER_TEMP/enterprise-sign.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir "$work/gnupg"
+          printf '%s\n' "$TRANSFER_PRIVATE_KEY" | gpg --batch --homedir "$work/gnupg" --import
+          unset TRANSFER_PRIVATE_KEY
+          gpg --batch --homedir "$work/gnupg" --list-secret-keys "$TRANSFER_FINGERPRINT" >/dev/null
+          name="unrent-enterprise-$VERSION.tar"
+          f="$work/$name"
+          gpg --batch --homedir "$work/gnupg" --output "$f" --decrypt transfer/bundle.tar.gpg
+          curl -fsS --retry 3 --max-time 60 -o "$work/record.json" "https://get.unrent.dev/enterprise/records/$VERSION.json"
+          jq -e --arg v "$VERSION" '.format == "unrent-enterprise-record/1" and .version == $v and
+            (.commit | test("^[0-9a-f]{40}$")) and (.bundle.sha256 | test("^[0-9a-f]{64}$")) and
+            (.signatures.release | type == "string") and (.manifest | type == "string")' "$work/record.json" >/dev/null
+          COMMIT=$(jq -r .commit "$work/record.json")
+          expected=$(jq -r .bundle.sha256 "$work/record.json")
+          printf '%s  %s\n' "$expected" "$f" | sha256sum --check --strict -
+          jq -j .signatures.release "$work/record.json" > "$f.release.sigstore.json"
+          jq -j .manifest "$work/record.json" > "$work/manifest.json"
+          [[ "$REBUILT_MANIFEST_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          printf '%s  %s\n' "$REBUILT_MANIFEST_SHA256" "$work/manifest.json" | sha256sum --check --strict -
+          jq -e --arg v "$VERSION" --arg c "$COMMIT" '.version == $v and .commit == $c' "$work/manifest.json" >/dev/null
+          cosign verify-blob --bundle "$f.release.sigstore.json" --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/PILOTAAI/unrent/.github/workflows/enterprise-release.yml@refs/heads/main" \
+            --certificate-github-workflow-repository PILOTAAI/unrent --certificate-github-workflow-sha "$COMMIT" "$f"
           cosign sign-blob --yes --signing-config rebuild/signing-config.json --bundle "$f.rebuild.sigstore.json" "$f"
           cosign verify-blob --bundle "$f.rebuild.sigstore.json" --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/enterprise-rebuild.yml@refs/tags/enterprise-v$VERSION" "$f"
-          # Both signatures together, exactly as an install checks them (the installer of that commit).
-          (cd src/tools/unrent-enterprise && go run . bundle verify "$GITHUB_WORKSPACE/$f")
-      - name: Publish the countersignature
-        run: |
-          f="unrent-enterprise-$VERSION.tar"
-          {
-            echo "Rebuilt PILOTAAI/unrent \`$COMMIT\` with its \`scripts/enterprise-release-build.sh\`, every input from the bundle's manifest;"
-            echo "the bundle is byte for byte the one enterprise-release.yml signed, so this repository's workflow signed it (signature 2 of 2)."
-            echo "The bundle itself is published only to installs, with a download token: get.unrent.dev/enterprise/$VERSION/."
-            echo
-            echo '```'
-            (cd out && sha256sum "$f" manifest.json)
-            echo '```'
-          } > notes.md
-          (cd out && sha256sum "$f" manifest.json > SHA256SUMS)
-          gh release create "enterprise-v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Rebuild of Enterprise $VERSION" --notes-file notes.md \
-            "out/$f.rebuild.sigstore.json" out/manifest.json out/SHA256SUMS
+          (cd "$work" && sha256sum "$name" manifest.json > SHA256SUMS)
+          gh release create "enterprise-v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Rebuild of Enterprise $VERSION" \
+            --notes "The isolated signer verified the first signature at $COMMIT and countersigned the identically rebuilt bytes." \
+            "$f.rebuild.sigstore.json" "$work/manifest.json" "$work/SHA256SUMS"
